@@ -42,6 +42,29 @@ class ReleaseFlowHelpersTest(unittest.TestCase):
                 flow = ReleaseFlow(args)
         self.assertEqual(flow.state["docker_tag"], "2.5.0")
 
+    def test_publish_dispatch_passes_release_version_and_tag(self) -> None:
+        for tag_args, expected_tag in [([], "3.1.0"), (["--docker-tag", "stable"], "stable")]:
+            with self.subTest(tag=expected_tag), tempfile.TemporaryDirectory() as tmp:
+                args = release_flow.parse_args([
+                    "run", "--release-version", "3.1.0", *tag_args,
+                    "--state-file", str(Path(tmp) / "state.json"),
+                    "--confirm-checkpoint", "TRIGGER_DOCKER_WORKFLOW",
+                ])
+                flow = ReleaseFlow(args)
+                with mock.patch.object(flow, "_run_command") as run_command:
+                    with mock.patch.object(flow, "_wait_for_new_run", return_value={"databaseId": 1}):
+                        flow._trigger_docker_workflow()
+
+                run_command.assert_any_call(
+                    [
+                        "gh", "workflow", "run", "docker-publish.yml",
+                        "--repo", "apolloconfig/apollo-quick-start", "--ref", "master",
+                        "-f", "release_version=3.1.0", "-f", f"tag={expected_tag}",
+                    ],
+                    mutate=True,
+                    check=True,
+                )
+
     def test_checkpoint_persistence_and_resume(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp)

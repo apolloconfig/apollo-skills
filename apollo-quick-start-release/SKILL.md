@@ -8,7 +8,7 @@ description: Orchestrate Apollo quick-start release updates with checkpoint-gate
 Run this skill when an Apollo release is finished and you want to drive `apolloconfig/apollo-quick-start` release follow-up in two human-gated phases:
 
 1. Trigger quick-start asset sync workflow to create/update the release PR.
-2. After PR merge, trigger docker publish workflow with the target tag.
+2. After PR merge, publish the Quick Start ZIP and Docker image for the requested release version.
 
 ## Workflow Contract
 
@@ -31,6 +31,8 @@ python3 scripts/release_flow.py run \
 
 ### Options
 
+- `--release-version`
+  - Supplies the required `release_version` input to both the sync and publish workflows.
 - `--docker-tag`
   - Docker workflow input `tag`.
   - Default: same as `--release-version`.
@@ -65,7 +67,7 @@ If execution stops at a checkpoint, rerun with `--confirm-checkpoint <NAME>`.
 - If no PR exists (no-change sync), allow proceeding directly.
 
 4. Docker checkpoint:
-- Trigger `.github/workflows/docker-publish.yml` on `master` with `tag=<docker_tag>`.
+- Trigger `.github/workflows/docker-publish.yml` on `master` with `release_version=<release_version>` and `tag=<docker_tag>`.
 - Wait for workflow completion.
 - Output final report with run URLs, PR metadata, and current pending checkpoint.
 

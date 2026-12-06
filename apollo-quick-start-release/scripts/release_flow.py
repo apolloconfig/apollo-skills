@@ -511,7 +511,7 @@ class ReleaseFlow:
 
         self._checkpoint(
             "TRIGGER_DOCKER_WORKFLOW",
-            "Trigger docker-publish.yml to publish quick-start Docker image.",
+            "Trigger docker-publish.yml to publish the Quick Start ZIP and Docker image.",
         )
 
         if self.args.dry_run:
@@ -536,6 +536,8 @@ class ReleaseFlow:
                 UPSTREAM_REPO,
                 "--ref",
                 "master",
+                "-f",
+                f"release_version={self.args.release_version}",
                 "-f",
                 f"tag={docker_tag}",
             ],
