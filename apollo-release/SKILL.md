@@ -51,7 +51,13 @@ If execution stops at a checkpoint, rerun with `--confirm-checkpoint <NAME>`.
 4. Verify release assets exist in release page after package workflow succeeds.
 5. Trigger `.github/workflows/docker-publish.yml` on `--target-branch` with release version and wait for completion.
 6. Promote prerelease to official release, mark it as `latest`, and publish announcement discussion in `Announcements`.
-7. Post-release housekeeping: bump to next SNAPSHOT, archive `CHANGES.md`, auto-manage milestones, and open post-release PR.
+7. Bump to the next SNAPSHOT and archive `CHANGES.md`. Populate and verify the released version's milestone before closing it, prepare the next milestone, and open the post-release PR.
+
+### Release milestone backfill
+
+- At `MANAGE_MILESTONES`, review the PR list for the previous release tag through the published tag. The script matches commits in that range to merged PRs in `apolloconfig/apollo` on `--target-branch`, including the release PR and CI, dependency, and documentation PRs. Commits without a matching PR do not create milestone items.
+- Cross-check the list against the archived `CHANGES.md` and investigate any listed PR outside that set before confirming. For example, `v3.0.0..v3.1.0` contained 35 merged PRs for `master`, including all 21 listed in the changelog.
+- Confirmation covers assigning missing PRs, reading back membership, closing the release milestone, and preparing the next one. Existing members are preserved. If a candidate belongs to another milestone, resolve the conflict before resuming. A retry checks current membership and skips completed assignments.
 
 ## Scripts
 

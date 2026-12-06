@@ -249,6 +249,77 @@ All issues and pull requests are [here](https://github.com/apolloconfig/apollo/m
         self.assertIn("scripts/sql/profiles/mysql-default/delta/v240-v250", section)
 
 
+class ReleaseMilestoneTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args = release_flow.parse_args([
+            "run", "--release-version", "3.1.0", "--next-snapshot", "3.2.0-SNAPSHOT",
+            "--highlight-prs", "5708", "--state-file", str(Path(tmp.name) / "state.json"),
+        ])
+        self.flow = ReleaseFlow(args)
+        self.milestones = [{"title": "3.1.0", "number": 22, "state": "open"}]
+
+    def test_tag_range_includes_unlisted_prs_and_excludes_later_merges(self) -> None:
+        archive = self.flow.state_path.parent / "CHANGES.md"
+        archive.write_text(
+            "Apollo 3.1.0\n---\n* [Fix](https://github.com/apolloconfig/apollo/pull/7)\n---\n",
+            encoding="utf-8",
+        )
+        self.flow.state.update(release_tag="v3.1.0", release_previous_tag="v3.0.0",
+                               changes_archive_path=str(archive), release_pr_number=8)
+        pages = [{"total": 3, "shas": ["fix", "direct"]}, {"total": 3, "shas": ["release"]}]
+        merged = [
+            {"number": 7, "mergeCommit": {"oid": "fix"}, "milestone": {"number": 22}},
+            {"number": 8, "mergeCommit": {"oid": "release"}, "milestone": None},
+            {"number": 9, "mergeCommit": {"oid": "later"}, "milestone": None},
+        ]
+        with mock.patch.object(self.flow, "_gh_items", side_effect=[pages, merged]) as reads:
+            self.assertEqual(self.flow._release_milestone_prs(), {7: 22, 8: None})
+            self.assertIn("/compare/v3.0.0...v3.1.0?", reads.call_args_list[0].args[0])
+            self.assertEqual(reads.call_args_list[1].kwargs["base"], "master")
+
+    def test_confirmation_precedes_milestone_writes(self) -> None:
+        self.flow.state["upstream_remote"] = "upstream"
+        self.flow.state["steps"]["post_release_branch_prepared"] = True
+        with mock.patch.object(self.flow, "_release_milestone_prs", return_value={7: None}), \
+                mock.patch.object(self.flow, "_ensure_next_milestone") as manage:
+            with self.assertRaises(release_flow.CheckpointPending):
+                self.flow._prepare_post_release_pr()
+        self.assertEqual(self.flow.state["pending_checkpoint"], "MANAGE_MILESTONES")
+        manage.assert_not_called()
+
+    def test_missing_pr_blocks_close_and_retry_skips_existing_assignments(self) -> None:
+        issues = "repos/apolloconfig/apollo/issues"
+        milestones = "repos/apolloconfig/apollo/milestones"
+        prs = {7: 22, 8: None}
+        with mock.patch.object(self.flow, "_gh_items", side_effect=[
+            self.milestones, [7, 99], self.milestones, [7, 8, 99],
+        ]), mock.patch.object(self.flow, "_gh_api_json") as api:
+            api.side_effect = [{"milestone": None}, {"milestone": {"number": 22}}]
+            with self.assertRaisesRegex(release_flow.ReleaseFlowError, r"missing release PRs \[8\]"):
+                self.flow._ensure_next_milestone("3.2.0", prs)
+            self.assertEqual(api.call_args_list, [
+                mock.call(f"{issues}/8"),
+                mock.call(f"{issues}/8", method="PATCH", fields={"milestone": 22}),
+            ])
+            api.reset_mock()
+            api.side_effect = [{"milestone": {"number": 22}}, {}, {"number": 24}]
+            self.assertEqual(self.flow._ensure_next_milestone("3.2.0", prs), 24)
+            self.assertEqual(api.call_args_list, [
+                mock.call(f"{issues}/8"),
+                mock.call(f"{milestones}/22", method="PATCH", fields={"state": "closed"}),
+                mock.call(milestones, method="POST", fields={"title": "3.2.0"}),
+            ])
+
+    def test_conflicting_milestone_preserved_before_any_writes(self) -> None:
+        with mock.patch.object(self.flow, "_gh_items", return_value=self.milestones), \
+                mock.patch.object(self.flow, "_gh_api_json") as api:
+            with self.assertRaisesRegex(release_flow.ReleaseFlowError, "other milestones"):
+                self.flow._ensure_next_milestone("3.2.0", {7: None, 8: 21})
+            api.assert_not_called()
+
+
 class ReleaseFlowHelpersTest(unittest.TestCase):
     def test_checkpoint_list_contains_required_items(self) -> None:
         self.assertIn("TRIGGER_PACKAGE_WORKFLOW", release_flow.CHECKPOINTS)
