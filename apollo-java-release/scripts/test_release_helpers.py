@@ -228,6 +228,170 @@ Uploaded to releases: https://central.sonatype.com/repository/releases/com/ctrip
         self.assertEqual(len(urls), 2)
 
 
+class ReleaseMilestoneTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / ".git").mkdir()
+        (self.root / "changes").mkdir()
+        (self.root / "pom.xml").write_text("<revision>2.6.0</revision>", encoding="utf-8")
+        changes = self.root / "CHANGES.md"
+        changes.write_text(
+            "Apollo Java 2.6.0\n---\n* [Fix](https://github.com/apolloconfig/apollo-java/pull/136)\n---\n",
+            encoding="utf-8",
+        )
+        self.args = release_flow.parse_args([
+            "run", "--release-version", "2.6.0", "--next-snapshot", "2.7.0-SNAPSHOT",
+            "--highlight-prs", "136", "--state-file", str(self.root / "state.json"),
+        ])
+        self.flow = ReleaseFlow(self.args)
+        self.flow.repo_root = self.root
+        self.flow.state.update(
+            release_previous_tag="v2.5.0", release_tag="v2.6.0", release_pr_number=160,
+            changes_archive_path=str(changes), upstream_remote="upstream",
+        )
+        self.milestones = [
+            {"title": "2.5.0", "number": 5, "state": "closed"},
+            {"title": "2.6.0", "number": 6, "state": "open"},
+        ]
+        self.endpoint = "repos/apolloconfig/apollo-java/milestones"
+        self.issue = "repos/apolloconfig/apollo-java/issues/160"
+
+    def test_tag_range_includes_unlisted_merges_and_excludes_later_prs(self) -> None:
+        pages = [{"total": 4, "shas": ["ci", "fix"]}, {"total": 4, "shas": ["direct", "release"]}]
+        merged = [
+            {"number": 131, "mergeCommit": {"oid": "ci"}, "milestone": {"number": 5}},
+            {"number": 136, "mergeCommit": {"oid": "fix"}, "milestone": {"number": 6}},
+            {"number": 160, "mergeCommit": {"oid": "release"}, "milestone": None},
+            {"number": 161, "mergeCommit": {"oid": "later"}, "milestone": None},
+        ]
+        with mock.patch.object(self.flow, "_gh_items", side_effect=[pages, merged]) as reads:
+            self.assertEqual(self.flow._release_milestone_prs(), {131: 5, 136: 6, 160: None})
+            self.assertIn("/apollo-java/compare/v2.5.0...v2.6.0?", reads.call_args_list[0].args[0])
+            self.assertEqual(reads.call_args_list[1].kwargs["base"], "main")
+
+    def test_incomplete_comparison_or_missing_release_pr_blocks_writes(self) -> None:
+        with mock.patch.object(self.flow, "_gh_items", side_effect=[
+            [{"total": 2, "shas": ["fix"]}], [{"total": 1, "shas": ["fix"]}],
+            [{"number": 136, "mergeCommit": {"oid": "fix"}, "milestone": None}],
+        ]), mock.patch.object(self.flow, "_gh_api_json") as api:
+            with self.assertRaisesRegex(release_flow.ReleaseFlowError, "Incomplete"):
+                self.flow._manage_milestones("2.7.0")
+            with self.assertRaisesRegex(release_flow.ReleaseFlowError, "Release PR #160"):
+                self.flow._manage_milestones("2.7.0")
+            api.assert_not_called()
+
+    def test_preview_preserves_other_milestones_and_resume_skips_completed_work(self) -> None:
+        prs = {131: 5, 136: 6, 160: None}
+        branch = "codex/post-release-2.7.0-SNAPSHOT"
+        with mock.patch.object(ReleaseFlow, "_release_milestone_prs", return_value=prs), \
+                mock.patch.object(ReleaseFlow, "_gh_items", side_effect=[
+                    self.milestones, self.milestones, [136, 160, 999],
+                ]), mock.patch.object(ReleaseFlow, "_gh_api_json") as api, \
+                mock.patch.object(ReleaseFlow, "_run_command", return_value=mock.Mock(stdout=branch)) as git:
+            with self.assertRaises(release_flow.CheckpointPending) as preview:
+                self.flow._prepare_post_release_pr()
+            self.assertIn("MANAGE_MILESTONES", str(preview.exception))
+            self.assertIn("#131 in 2.5.0", str(preview.exception))
+            self.assertIn("[160]", str(preview.exception))
+            api.assert_not_called()
+
+            self.args.confirm_checkpoint = "MANAGE_MILESTONES"
+            resumed = ReleaseFlow(self.args)
+            resumed.repo_root = self.root
+            api.side_effect = [{"milestone": None}, {}, {}, {"number": 7}]
+            with self.assertRaisesRegex(release_flow.CheckpointPending, "PUSH_POST_RELEASE_PR"):
+                resumed._prepare_post_release_pr()
+            self.assertEqual(api.call_args_list, [
+                mock.call(self.issue),
+                mock.call(self.issue, method="PATCH", fields={"milestone": 6}),
+                mock.call(f"{self.endpoint}/6", method="PATCH", fields={"state": "closed"}),
+                mock.call(self.endpoint, method="POST", fields={"title": "2.7.0"}),
+            ])
+            self.assertEqual(resumed.state["milestone_prs"], [136, 160])
+            self.assertEqual(resumed.state["preserved_milestone_prs"], {"131": 5})
+            self.assertIn("milestone/7?", (self.root / "CHANGES.md").read_text())
+            self.assertIn("pull/136", Path(resumed.state["changes_archive_path"]).read_text())
+
+            draft = self.root / ".git" / "post-release-pr-2.7.0.md"
+            draft.write_text("Edited after review", encoding="utf-8")
+            git.reset_mock()
+            api.reset_mock()
+            with self.assertRaisesRegex(release_flow.CheckpointPending, "PUSH_POST_RELEASE_PR"):
+                resumed._prepare_post_release_pr()
+            git.assert_called_once_with(["git", "branch", "--show-current"])
+            api.assert_not_called()
+            self.assertEqual(draft.read_text(), "Edited after review")
+
+    def test_create_missing_release_milestone_only_after_preview(self) -> None:
+        with mock.patch.object(self.flow, "_release_milestone_prs", return_value={131: 5, 160: None}), \
+                mock.patch.object(self.flow, "_gh_items", side_effect=[
+                    self.milestones[:1], self.milestones[:1], [160],
+                ]), mock.patch.object(self.flow, "_gh_api_json") as api:
+            with self.assertRaises(release_flow.CheckpointPending):
+                self.flow._manage_milestones("2.7.0")
+            api.assert_not_called()
+
+            self.args.confirm_checkpoint = "MANAGE_MILESTONES"
+            api.side_effect = [self.milestones[1], {"milestone": None}, {}, {}, {"number": 7}]
+            self.flow._manage_milestones("2.7.0")
+            self.assertEqual(api.call_args_list, [
+                mock.call(self.endpoint, method="POST", fields={"title": "2.6.0"}),
+                mock.call(self.issue),
+                mock.call(self.issue, method="PATCH", fields={"milestone": 6}),
+                mock.call(f"{self.endpoint}/6", method="PATCH", fields={"state": "closed"}),
+                mock.call(self.endpoint, method="POST", fields={"title": "2.7.0"}),
+            ])
+
+    def test_new_assignment_requires_review_and_is_never_overwritten(self) -> None:
+        self.args.confirm_checkpoint = "MANAGE_MILESTONES"
+        prs = {131: None, 160: None}
+        with mock.patch.object(self.flow, "_release_milestone_prs", return_value=prs), \
+                mock.patch.object(self.flow, "_gh_items", return_value=self.milestones), \
+                mock.patch.object(self.flow, "_gh_api_json", return_value={"milestone": {"number": 5}}) as api:
+            with self.assertRaises(release_flow.CheckpointPending):
+                self.flow._manage_milestones("2.7.0")
+            prs[131] = 5
+            with self.assertRaisesRegex(release_flow.CheckpointPending, "#131 in 2.5.0"):
+                self.flow._manage_milestones("2.7.0")
+            api.assert_not_called()
+            with self.assertRaisesRegex(release_flow.ReleaseFlowError, "PR #160"):
+                self.flow._manage_milestones("2.7.0")
+            api.assert_called_once_with(self.issue)
+
+    def test_failed_verification_blocks_close_and_retry_reuses_assignments(self) -> None:
+        prs = {136: 6, 160: None}
+        self.milestones.append({"title": "2.7.0", "number": 7, "state": "open"})
+        with mock.patch.object(self.flow, "_release_milestone_prs", return_value=prs), \
+                mock.patch.object(self.flow, "_gh_items", side_effect=[
+                    self.milestones, self.milestones, [136], self.milestones, self.milestones, [136, 160],
+                ]), mock.patch.object(self.flow, "_gh_api_json") as api:
+            with self.assertRaises(release_flow.CheckpointPending):
+                self.flow._manage_milestones("2.7.0")
+            self.args.confirm_checkpoint = "MANAGE_MILESTONES"
+            api.side_effect = [{"milestone": None}, {}, {}]
+            with self.assertRaisesRegex(release_flow.ReleaseFlowError, r"missing release PRs \[160\]"):
+                self.flow._manage_milestones("2.7.0")
+            self.assertFalse(self.flow._step_done("milestones_managed"))
+            self.assertEqual(api.call_count, 2)
+
+            prs[160] = 6
+            api.reset_mock()
+            with self.assertRaises(release_flow.CheckpointPending):
+                self.flow._manage_milestones("2.7.0")
+            self.flow._manage_milestones("2.7.0")
+            api.assert_called_once_with(f"{self.endpoint}/6", method="PATCH", fields={"state": "closed"})
+            self.assertEqual(self.flow.state["next_milestone_number"], 7)
+
+    def test_dry_run_does_not_read_milestones_or_persist_progress(self) -> None:
+        self.args.dry_run = True
+        with mock.patch.object(self.flow, "_run_command") as run:
+            self.flow._manage_milestones("2.7.0")
+            run.assert_not_called()
+        self.assertFalse(self.flow.state_path.exists())
+
+
 class ReleaseFlowHelpersTest(unittest.TestCase):
     def test_normalize_github_slug(self) -> None:
         cases = {

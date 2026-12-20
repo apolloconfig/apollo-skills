@@ -32,6 +32,7 @@ python3 scripts/release_flow.py run \
 - `CREATE_PRERELEASE`
 - `TRIGGER_RELEASE_WORKFLOW`
 - `CREATE_ANNOUNCEMENT_DISCUSSION`
+- `MANAGE_MILESTONES`
 - `PUSH_POST_RELEASE_PR`
 
 If execution stops at a checkpoint, rerun with `--confirm-checkpoint <NAME>`.
@@ -42,9 +43,16 @@ If execution stops at a checkpoint, rerun with `--confirm-checkpoint <NAME>`.
 2. Wait for release PR merge, then create GitHub prerelease (`vX.Y.Z`, target `main`).
 3. Trigger `.github/workflows/release.yml`; the workflow publishes through `central-publishing-maven-plugin` with `autoPublish=true` and waits until `published`.
 4. Publish announcement discussion in `Announcements` with title/body aligned to existing Apollo Java style.
-5. Post-release housekeeping: bump to next SNAPSHOT, archive `CHANGES.md`, close/create milestones, and open post-release PR.
+5. Archive `CHANGES.md`, populate and verify the release milestone, close it, and prepare the next milestone. Open the post-release PR with the next SNAPSHOT and updated milestone link.
 6. Promote prerelease tag to official release, mark it as `latest`, after workflow publish succeeds.
-7. Print final report with PR/release/workflow/discussion links for traceability.
+7. Report the PR, release, workflow and discussion links, verified milestone PRs, and PRs kept in other milestones.
+
+### Release milestone backfill
+
+- At `MANAGE_MILESTONES`, show the maintainer the PRs to assign, the PRs already in this milestone, and the PRs that will stay in other milestones. Ask for confirmation before writing to GitHub. If the list changes on resume, review the updated preview.
+- The script matches commits between the previous and current release tags to PRs merged into `apolloconfig/apollo-java:main`. This includes the release PR and changes such as CI, documentation, and dependency updates. Check any unmatched PRs from the archived `CHANGES.md` before confirming. A missing release PR blocks the operation.
+- Confirmation covers creating the release milestone if needed, assigning only unassigned PRs, verifying membership, closing the milestone, and preparing the next one. Keep existing members and other milestone assignments intact. For example, PR #131 merged after `v2.5.0` and belongs to 2.5.0. It stays there and is excluded from the next version's membership check.
+- If verification fails, resume with the same state file. Review the refreshed list and confirm the remaining work. Completed assignments are skipped.
 
 ## Scripts
 
@@ -70,7 +78,7 @@ If execution stops at a checkpoint, rerun with `--confirm-checkpoint <NAME>`.
 
 - Prefer `--dry-run` first to validate plan and checkpoints without side effects.
 - Keep release operations on clean working tree unless explicitly bypassing with `--allow-dirty`.
-- Do not push, create PRs, create releases, trigger workflows, or publish discussions without checkpoint confirmation.
+- Do not push, create PRs or releases, trigger workflows, edit milestones, or publish discussions without checkpoint confirmation.
 - `--highlight-prs` is required and determines which PRs are used for `Highlights`; do not auto-pick highlights.
 - Always show generated release PR/release notes/announcement/post-release PR drafts and confirm wording before corresponding publish checkpoints.
 - Release notes `What's Changed` entries should include PR authors using `by @<author> in <PR URL>` format so contributors are notified.

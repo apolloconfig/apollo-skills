@@ -23,6 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from github_discussion import create_discussion  # noqa: E402
 from release_notes_builder import (  # noqa: E402
     build_release_content,
+    parse_change_entries,
     parse_highlight_pr_numbers,
 )
 
@@ -33,6 +34,7 @@ CHECKPOINTS = {
     "CREATE_PRERELEASE",
     "TRIGGER_RELEASE_WORKFLOW",
     "CREATE_ANNOUNCEMENT_DISCUSSION",
+    "MANAGE_MILESTONES",
     "PUSH_POST_RELEASE_PR",
 }
 
@@ -104,7 +106,6 @@ class ReleaseFlow:
         self.state["release_version"] = self.args.release_version
         self.state["next_snapshot"] = self.args.next_snapshot
         self.state["highlight_prs"] = list(resolved_highlight_prs)
-        self._save_state()
 
     def _load_state(self) -> dict[str, Any]:
         if self.state_path.exists():
@@ -117,6 +118,8 @@ class ReleaseFlow:
         }
 
     def _save_state(self) -> None:
+        if self.args.dry_run:
+            return
         self.state_path.write_text(
             json.dumps(self.state, indent=2, ensure_ascii=True, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -158,7 +161,7 @@ class ReleaseFlow:
             returncode=completed.returncode,
         )
 
-    def _checkpoint(self, name: str, message: str) -> None:
+    def _checkpoint(self, name: str, message: str, *, require_preview: bool = False) -> None:
         if name not in CHECKPOINTS:
             raise ReleaseFlowError(f"Unknown checkpoint: {name}")
         if self.args.dry_run:
@@ -167,13 +170,14 @@ class ReleaseFlow:
 
         confirm = self.args.confirm_checkpoint
         pending = self.state.get("pending_checkpoint")
-        if confirm == name:
+        previewed = pending == name and self.state.get("pending_message") == message
+        if confirm == name and (not require_preview or previewed):
             self.state.pop("pending_checkpoint", None)
             self.state.pop("pending_message", None)
             self._save_state()
             return
 
-        if pending != name:
+        if not previewed:
             self.state["pending_checkpoint"] = name
             self.state["pending_message"] = message
             self._save_state()
@@ -803,37 +807,52 @@ class ReleaseFlow:
         upstream_remote = self.state["upstream_remote"]
         next_release = self.args.next_snapshot.replace("-SNAPSHOT", "")
 
-        self._run_command(["git", "fetch", upstream_remote, "main"], mutate=True, check=True)
-        self._run_command(
-            ["git", "checkout", "-B", branch_name, f"{upstream_remote}/main"],
-            mutate=True,
-            check=True,
-        )
-
-        # Archive CHANGES.md before resetting it.
-        archived_path = self.repo_root / "changes" / f"changes-{self.args.release_version}.md"
-        current_changes = (self.repo_root / "CHANGES.md").read_text(encoding="utf-8")
-        if self.args.dry_run:
-            print(f"[dry-run] archive CHANGES.md -> {archived_path}")
-        else:
-            archived_path.write_text(current_changes, encoding="utf-8")
-
-        next_milestone_number = self._ensure_next_milestone(next_release)
-        self._write_revision(self.args.next_snapshot)
-        self._write_changes_template(next_release, next_milestone_number)
-
-        if not self.args.dry_run:
-            self._run_command(["git", "add", "pom.xml", "CHANGES.md", str(archived_path)], mutate=True, check=True)
+        if not self._step_done("post_release_branch_prepared"):
+            self._run_command(["git", "fetch", upstream_remote, "main"], mutate=True)
             self._run_command(
-                ["git", "commit", "-m", f"chore: bump version to {self.args.next_snapshot}"],
+                ["git", "checkout", "-B", branch_name, f"{upstream_remote}/main"],
                 mutate=True,
-                check=True,
             )
 
-        body_path = self.repo_root / ".git" / f"post-release-pr-{next_release}.md"
-        body_path.write_text(self._render_post_release_pr_body(next_release), encoding="utf-8")
+            archived_path = self.repo_root / "changes" / f"changes-{self.args.release_version}.md"
+            if self.args.dry_run:
+                print(f"[dry-run] archive CHANGES.md -> {archived_path}")
+            else:
+                shutil.copyfile(self.repo_root / "CHANGES.md", archived_path)
+            self._mark_step_done(
+                "post_release_branch_prepared",
+                {"post_release_branch": branch_name, "changes_archive_path": str(archived_path)},
+            )
+        elif not self.args.dry_run:
+            current_branch = self._run_command(["git", "branch", "--show-current"]).stdout.strip()
+            if current_branch != branch_name:
+                raise ReleaseFlowError(f"Switch back to {branch_name} before resuming the release.")
 
-        print(f"Generated post-release PR draft: {body_path}")
+        if not self._step_done("milestones_managed"):
+            self._manage_milestones(next_release)
+
+        body_path = self.repo_root / ".git" / f"post-release-pr-{next_release}.md"
+        if not self._step_done("post_release_commit_created"):
+            self._write_revision(self.args.next_snapshot)
+            self._write_changes_template(next_release, self.state["next_milestone_number"])
+            body_path.write_text(self._render_post_release_pr_body(next_release), encoding="utf-8")
+            if not self.args.dry_run:
+                self._run_command(
+                    ["git", "add", "pom.xml", "CHANGES.md", self.state["changes_archive_path"]],
+                    mutate=True,
+                )
+                self._run_command(
+                    ["git", "commit", "-m", f"chore: bump version to {self.args.next_snapshot}"],
+                    mutate=True,
+                )
+            self._mark_step_done("post_release_commit_created")
+
+        if not body_path.is_file():
+            body_path.write_text(self._render_post_release_pr_body(next_release), encoding="utf-8")
+            raise CheckpointPending(
+                f"Recreated missing draft at {body_path}. Review it before confirming PUSH_POST_RELEASE_PR again."
+            )
+        print(f"Post-release PR draft: {body_path}")
         self._checkpoint(
             "PUSH_POST_RELEASE_PR",
             "Review post-release PR draft, then push branch and create snapshot bump PR.",
@@ -882,49 +901,134 @@ class ReleaseFlow:
             {
                 "post_release_pr_url": pr_url,
                 "post_release_branch": branch_name,
-                "changes_archive_path": str(archived_path),
-                "next_milestone_number": next_milestone_number,
             },
         )
         self._mark_timestamp("post_release_pr_created_at")
 
-    def _ensure_next_milestone(self, next_release: str) -> int:
-        if self.args.dry_run:
-            return -1
+    def _gh_items(self, endpoint: str, selector: str, **fields: str) -> list[Any]:
+        cmd = ["gh", "api", endpoint, "--paginate", "--jq", f"({selector}) | @json"]
+        for key, value in fields.items():
+            cmd.extend(["-f", f"{key}={value}"])
+        lines = self._run_command(cmd).stdout.splitlines()
+        return [json.loads(line) for line in lines]
 
-        milestones = self._gh_api_json(
-            "repos/apolloconfig/apollo-java/milestones?state=all&per_page=100"
+    def _release_milestone_prs(self) -> dict[int, Optional[int]]:
+        tag = self.state["release_tag"]
+        previous = self.state["release_previous_tag"]
+        repo = f"repos/{UPSTREAM_REPO}"
+        if previous:
+            pages = self._gh_items(
+                f"{repo}/compare/{previous}...{tag}?per_page=100",
+                "{total: .total_commits, shas: [.commits[].sha]}",
+            )
+            commits = {sha for page in pages for sha in page["shas"]}
+            if not pages or len(commits) != pages[0]["total"]:
+                raise ReleaseFlowError(f"Incomplete commit comparison for {previous}...{tag}")
+        else:
+            commits = set(self._gh_items(f"{repo}/commits?sha={tag}&per_page=100", ".[].sha"))
+
+        # Match merge SHAs so squash, rebase, and merge commits all work without
+        # requiring a PR number in the commit message or the changelog.
+        query = """
+        query($base: String!, $endCursor: String) {
+          repository(owner: "apolloconfig", name: "apollo-java") {
+            pullRequests(baseRefName: $base, states: MERGED, first: 100, after: $endCursor) {
+              nodes { number mergeCommit { oid } milestone { number } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }"""
+        merged = self._gh_items(
+            "graphql", ".data.repository.pullRequests.nodes[]", query=query, base="main"
+        )
+        prs = {
+            pr["number"]: (pr["milestone"] or {}).get("number")
+            for pr in merged
+            if pr["mergeCommit"] and pr["mergeCommit"]["oid"] in commits
+        }
+
+        entries, _ = parse_change_entries(
+            Path(self.state["changes_archive_path"]), self.args.release_version
+        )
+        listed = {
+            entry.pr_number for entry in entries
+            if entry.pr_number and entry.pr_url and entry.pr_url.startswith(f"https://github.com/{UPSTREAM_REPO}/pull/")
+        }
+        unmatched = listed - prs.keys()
+        if unmatched:
+            print(f"Changelog PRs without a matching merge commit on main: {sorted(unmatched)}")
+        if self.state["release_pr_number"] not in prs:
+            raise ReleaseFlowError(f"Release PR #{self.state['release_pr_number']} is missing from {tag}")
+        return prs
+
+    def _manage_milestones(self, next_release: str) -> None:
+        version = self.args.release_version
+        action = f"Verify and close the {version} milestone, then prepare the {next_release} milestone."
+        if self.args.dry_run:
+            self._checkpoint("MANAGE_MILESTONES", f"Backfill merged PRs. {action}")
+            self._mark_step_done("milestones_managed", {"next_milestone_number": -1})
+            return
+
+        prs = self._release_milestone_prs()
+        endpoint = f"repos/{UPSTREAM_REPO}/milestones"
+        milestones = {m["title"]: m for m in self._gh_items(f"{endpoint}?state=all&per_page=100", ".[]")}
+        current = milestones.get(version)
+        number = current["number"] if current else None
+        target = f"{version} (milestone #{number})" if current else f"new milestone {version}"
+        titles = {m["number"]: m["title"] for m in milestones.values()}
+        assign = sorted(pr for pr, assigned in prs.items() if assigned is None)
+        existing = sorted(pr for pr, assigned in prs.items() if assigned is not None and assigned == number)
+        preserved = {pr: m for pr, m in sorted(prs.items()) if m not in (None, number)}
+        keep = ", ".join(
+            f"PR #{pr} in {titles.get(m, 'unknown')} (milestone #{m})" for pr, m in preserved.items()
+        )
+        previous = self.state["release_previous_tag"] or "start"
+        self._checkpoint(
+            "MANAGE_MILESTONES",
+            f"{previous}..{self.state['release_tag']} on main ({len(prs)} merged PRs)\n"
+            f"Assign to {target} ({len(assign)}): {assign}\n"
+            f"Already in {version} ({len(existing)}): {existing}\n"
+            f"Keep in other milestones ({len(preserved)}): {keep or 'none'}\n{action}",
+            require_preview=True,
         )
 
-        current_release_number = None
-        next_milestone_number = None
+        if current is None:
+            current = self._gh_api_json(endpoint, method="POST", fields={"title": version})
+            number = current["number"]
 
-        for milestone in milestones:
-            title = milestone.get("title", "")
-            number = milestone.get("number")
-            state = milestone.get("state")
-            if title == self.args.release_version:
-                current_release_number = (number, state)
-            if title == next_release:
-                next_milestone_number = number
+        issues = f"repos/{UPSTREAM_REPO}/issues"
+        for pr in assign:
+            issue_url = f"{issues}/{pr}"
+            live = self._gh_api_json(issue_url)["milestone"]
+            if live is None:
+                self._gh_api_json(issue_url, method="PATCH", fields={"milestone": number})
+            elif live["number"] != number:
+                raise ReleaseFlowError(
+                    f"PR #{pr} is now in milestone #{live['number']}. Re-run to review the updated list."
+                )
 
-        if current_release_number and current_release_number[1] != "closed":
-            number = current_release_number[0]
-            self._gh_api_json(
-                f"repos/apolloconfig/apollo-java/milestones/{number}",
-                method="PATCH",
-                fields={"state": "closed"},
-            )
+        expected = sorted(assign + existing)
+        members = self._gh_items(
+            f"{issues}?milestone={number}&state=all&per_page=100", ".[] | select(.pull_request) | .number"
+        )
+        missing = set(expected) - set(members)
+        if missing:
+            raise ReleaseFlowError(f"Milestone #{number} is missing release PRs {sorted(missing)}. Re-run to verify.")
+        if current["state"] != "closed":
+            self._gh_api_json(f"{endpoint}/{number}", method="PATCH", fields={"state": "closed"})
+        following = milestones.get(next_release)
+        if following is None:
+            following = self._gh_api_json(endpoint, method="POST", fields={"title": next_release})
 
-        if next_milestone_number is None:
-            created = self._gh_api_json(
-                "repos/apolloconfig/apollo-java/milestones",
-                method="POST",
-                fields={"title": next_release},
-            )
-            next_milestone_number = created["number"]
-
-        return int(next_milestone_number)
+        self._mark_step_done(
+            "milestones_managed",
+            {
+                "next_milestone_number": following["number"],
+                "milestone_prs": expected,
+                "preserved_milestone_prs": {str(pr): m for pr, m in preserved.items()},
+            },
+        )
+        self._mark_timestamp("milestones_managed_at")
 
     def _write_changes_template(self, next_release: str, milestone_number: int) -> None:
         milestone_ref = "TBD" if milestone_number < 0 else str(milestone_number)
@@ -987,7 +1091,7 @@ class ReleaseFlow:
         endpoint: str,
         *,
         method: str = "GET",
-        fields: Optional[dict[str, str]] = None,
+        fields: Optional[dict[str, Any]] = None,
     ) -> Any:
         cmd = ["gh", "api"]
         if method != "GET":
@@ -995,8 +1099,8 @@ class ReleaseFlow:
         cmd.append(endpoint)
         if fields:
             for key, value in fields.items():
-                cmd.extend(["-f", f"{key}={value}"])
-        output = self._run_command(cmd, check=True)
+                cmd.extend(["-F" if isinstance(value, int) else "-f", f"{key}={value}"])
+        output = self._run_command(cmd, mutate=method != "GET")
         return json.loads(output.stdout)
 
     @staticmethod
@@ -1060,6 +1164,8 @@ class ReleaseFlow:
             "release_workflow_url": self.state.get("release_workflow_url"),
             "announcement_status": self.state.get("announcement_status"),
             "announcement_url": self.state.get("announcement_url"),
+            "milestone_prs": self.state.get("milestone_prs"),
+            "preserved_milestone_prs": self.state.get("preserved_milestone_prs"),
             "post_release_pr_url": self.state.get("post_release_pr_url"),
         }
         print(json.dumps(report, indent=2, ensure_ascii=True))
