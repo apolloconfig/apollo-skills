@@ -20,6 +20,142 @@ class ContributorPromotionReviewTest(unittest.TestCase):
         self.assertTrue(cpr.is_automation_account("dosubot"))
         self.assertTrue(cpr.is_automation_account("hound"))
         self.assertTrue(cpr.is_automation_account("codecov"))
+        self.assertTrue(cpr.is_automation_account("apolloconfig-pr-steward"))
+        self.assertTrue(cpr.is_automation_account("chatgpt-codex-connector"))
+
+    def test_actor_types_filter_unknown_bots_but_keep_human_replies(self):
+        repo = "apolloconfig/apollo"
+        timestamp = "2026-03-10T00:00:00Z"
+        bot = {"__typename": "Bot", "login": "new-review-service"}
+        user = {"__typename": "User", "login": "Alice"}
+        comments = {
+            "nodes": [
+                {"author": bot, "createdAt": timestamp, "url": "bot-comment"},
+                {"author": user, "createdAt": timestamp, "url": "human-comment"},
+            ]
+        }
+        thread = {"repository": {"nameWithOwner": repo}, "author": bot, "comments": comments}
+        pr = {
+            **thread,
+            "mergedAt": timestamp,
+            "url": "pr",
+            "reviews": {
+                "nodes": [
+                    {"author": {**bot, "login": "another-service"}, "submittedAt": timestamp, "url": "bot-review"},
+                    {"author": user, "submittedAt": timestamp, "url": "review"},
+                ]
+            },
+        }
+
+        contributors = cpr.aggregate_recent_activity(
+            pr_nodes=[pr],
+            issue_nodes=[{**thread, "author": {"login": "bob"}}],
+            discussion_nodes_by_repo={repo: [{**thread, "author": {"login": "bob"}}]},
+            allowed_repos={repo},
+            policy=cpr.load_policy(cpr.DEFAULT_POLICY_FILE),
+            ignored_logins=set(),
+            aliases={},
+            cutoff=cpr.iso_to_datetime(timestamp),
+        )
+
+        self.assertEqual({"alice"}, set(contributors))
+        breakdown = contributors["alice"]["recentBreakdown"]
+        for field in ("reviews", "prComments", "issueComments", "discussionComments"):
+            self.assertEqual(1, breakdown[field], field)
+
+    def test_issue_comment_pagination_is_independent_of_search_pages(self):
+        repo = "apolloconfig/apollo"
+        timestamp = "2026-03-10T00:00:00Z"
+
+        def connection(nodes, cursor=None):
+            return {"nodes": nodes, "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor}}
+
+        def comment(login, url, created=timestamp):
+            return {"author": {"login": login}, "url": url, "createdAt": created}
+
+        issue = {
+            "id": "long",
+            "repository": {"nameWithOwner": repo},
+            "author": {"login": "alice"},
+            "comments": connection([comment("old", "old", "2025-01-01T00:00:00Z")], "page2"),
+        }
+        excluded = {**issue, "id": "excluded", "repository": {"nameWithOwner": "apolloconfig/.github"}}
+        short = {**issue, "id": "short", "comments": connection([comment("carol", "short")])}
+        second = comment("bob", "second")
+        pages = {
+            "page2": connection([second, comment("old-alice", "self")], "page3"),
+            "page3": connection([
+                second,
+                comment("bob", "third"),
+                comment("ignored", "ignored"),
+                {"author": {"__typename": "Bot", "login": "service"}, "url": "bot", "createdAt": timestamp},
+                {"author": None, "url": "deleted", "createdAt": timestamp},
+            ]),
+        }
+
+        def graphql(query, variables):
+            if "searchQuery" in variables:
+                search = {None: connection([issue, excluded], "next"), "next": connection([short])}
+                return {"data": {"search": search[variables["cursor"]]}}
+            self.assertEqual("long", variables["id"])
+            return {"data": {"node": {"comments": pages[variables["cursor"]]}}}
+
+        with mock.patch.object(cpr, "gh_graphql_json", side_effect=graphql) as request:
+            issues = cpr.fetch_recent_issues("apolloconfig", "2026-03-10", allowed_repos={repo})
+
+        self.assertEqual(4, request.call_count)
+        contributors = cpr.aggregate_recent_activity(
+            pr_nodes=[],
+            issue_nodes=issues,
+            discussion_nodes_by_repo={},
+            allowed_repos={repo},
+            policy=cpr.load_policy(cpr.DEFAULT_POLICY_FILE),
+            ignored_logins={"ignored"},
+            aliases={"old-alice": "alice"},
+            cutoff=cpr.iso_to_datetime(timestamp),
+        )
+        self.assertEqual({"bob", "carol"}, set(contributors))
+        self.assertEqual(2, contributors["bob"]["recentBreakdown"]["issueComments"])
+        self.assertEqual({"second", "third"}, {e["url"] for e in contributors["bob"]["recentEvidence"]})
+
+    def test_incomplete_comment_pagination_does_not_silently_undercount(self):
+        for node in (
+            None,
+            {"comments": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}}},
+            {"comments": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "same"}}},
+        ):
+            with self.subTest(node=node):
+                comments = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "same"}}
+                issue = {"id": "long", "comments": comments}
+                with mock.patch.object(cpr, "gh_graphql_json", side_effect=[{"data": {"node": node}}]) as request:
+                    with self.assertRaises(RuntimeError):
+                        cpr.fetch_remaining_issue_comments(issue)
+                request.assert_called_once()
+
+    def test_history_excludes_self_reviews_from_evidence_and_pmc_threshold(self):
+        contributor = cpr.new_contributor("alice")
+        contributor.update(currentRole="committer", recentScore=30, recentRepos=["org/a", "org/b"])
+        policy = cpr.load_policy(cpr.DEFAULT_POLICY_FILE)
+
+        def search(query, *, limit):
+            if "reviewed-by:alice" in query:
+                other = {"html_url": "other-pr", "created_at": "2026-01-01T00:00:00Z"}
+                own = {"html_url": "own-pr", "created_at": "2025-01-01T00:00:00Z"}
+                if "-author:alice" in query:
+                    return {"totalCount": 14, "items": [other]}
+                return {"totalCount": 15, "items": [other, own]}
+            return {"totalCount": 10, "items": []}
+
+        with mock.patch.object(cpr, "search_issues", side_effect=search):
+            cpr.enrich_history(contributor, policy=policy, include_discussions=False)
+
+        history = contributor["history"]
+        self.assertEqual(14, history["reviewedPullRequests"])
+        self.assertEqual(["other-pr"], [item["url"] for item in history["keyEvidence"]])
+        self.assertEqual(["2026-Q1"], history["activityQuarters"])
+        recommendation, blockers = cpr.build_recommendation(contributor, policy["thresholds"])
+        self.assertEqual(cpr.SECTION_CONTINUE, recommendation["key"])
+        self.assertIn("Historical reviewed PR thread count is below 15.", blockers)
 
     def test_normalize_login_breaks_alias_cycle(self):
         aliases = {"alice": "bob", "bob": "alice"}

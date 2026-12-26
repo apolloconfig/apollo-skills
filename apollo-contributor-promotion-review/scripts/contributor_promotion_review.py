@@ -43,6 +43,8 @@ SEARCH_RATE_LIMIT_MARKERS = (
     "secondary rate limit",
 )
 KNOWN_AUTOMATION_LOGINS = {
+    "apolloconfig-pr-steward",
+    "chatgpt-codex-connector",
     "copilot",
     "copilot-pull-request-reviewer",
     "copilot-swe-agent",
@@ -100,30 +102,35 @@ query($searchQuery: String!, $cursor: String) {
         repository {
           nameWithOwner
         }
-        author {
-          login
-        }
+        author { __typename login }
         reviews(first: 50) {
           nodes {
             url
             state
             submittedAt
-            author {
-              login
-            }
+            author { __typename login }
           }
         }
         comments(first: 50) {
           nodes {
             url
             createdAt
-            author {
-              login
-            }
+            author { __typename login }
           }
         }
       }
     }
+  }
+}
+"""
+
+ISSUE_COMMENTS_FRAGMENT = """
+fragment IssueComments on IssueCommentConnection {
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    url
+    createdAt
+    author { __typename login }
   }
 }
 """
@@ -137,6 +144,7 @@ query($searchQuery: String!, $cursor: String) {
     }
     nodes {
       ... on Issue {
+        id
         number
         title
         url
@@ -146,23 +154,23 @@ query($searchQuery: String!, $cursor: String) {
         repository {
           nameWithOwner
         }
-        author {
-          login
-        }
-        comments(first: 50) {
-          nodes {
-            url
-            createdAt
-            author {
-              login
-            }
-          }
-        }
+        author { __typename login }
+        comments(first: 50) { ...IssueComments }
       }
     }
   }
 }
-"""
+""" + ISSUE_COMMENTS_FRAGMENT
+
+ISSUE_COMMENTS_QUERY = """
+query($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on Issue {
+      comments(first: 100, after: $cursor) { ...IssueComments }
+    }
+  }
+}
+""" + ISSUE_COMMENTS_FRAGMENT
 
 RECENT_DISCUSSIONS_QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
@@ -178,16 +186,12 @@ query($owner: String!, $name: String!, $cursor: String) {
         url
         createdAt
         updatedAt
-        author {
-          login
-        }
+        author { __typename login }
         comments(first: 50) {
           nodes {
             url
             createdAt
-            author {
-              login
-            }
+            author { __typename login }
           }
         }
       }
@@ -257,13 +261,13 @@ def is_automation_account(login: str) -> bool:
     return normalized in KNOWN_AUTOMATION_LOGINS or normalized.endswith("[bot]")
 
 
-def is_human_login(login: str | None, ignored_logins: set[str], aliases: dict[str, str]) -> bool:
-    normalized = normalize_login(login, aliases)
-    if not normalized:
-        return False
-    if normalized in ignored_logins:
-        return False
-    return not is_automation_account(normalized)
+def human_author_login(node: dict[str, Any], ignored_logins: set[str], aliases: dict[str, str]) -> str:
+    author = node.get("author") or {}
+    # GraphQL Bot logins can omit the [bot] suffix. Older payloads lack the type.
+    if author.get("__typename", "User") != "User":
+        return ""
+    login = normalize_login(author.get("login"), aliases)
+    return "" if login in ignored_logins or is_automation_account(login) else login
 
 
 def is_retryable_gh_error(error: subprocess.CalledProcessError) -> bool:
@@ -460,8 +464,32 @@ def fetch_recent_pull_requests(org: str, cutoff_date: str) -> list[dict[str, Any
     return fetch_search_nodes(f"org:{org} is:pr updated:>={cutoff_date} sort:updated-desc", RECENT_PRS_QUERY)
 
 
-def fetch_recent_issues(org: str, cutoff_date: str) -> list[dict[str, Any]]:
-    return fetch_search_nodes(f"org:{org} is:issue updated:>={cutoff_date} sort:updated-desc", RECENT_ISSUES_QUERY)
+def fetch_remaining_issue_comments(issue: dict[str, Any]) -> None:
+    comments = issue["comments"]
+    seen_cursors: set[str] = set()
+    while comments["pageInfo"]["hasNextPage"]:
+        cursor = comments["pageInfo"].get("endCursor")
+        if not cursor or cursor in seen_cursors:
+            raise RuntimeError(f"Cannot advance comment pagination for issue {issue['id']}")
+        seen_cursors.add(cursor)
+        payload = gh_graphql_json(ISSUE_COMMENTS_QUERY, {"id": issue["id"], "cursor": cursor})
+        node = payload["data"]["node"]
+        if not node or not node.get("comments"):
+            raise RuntimeError(f"Missing comment page for issue {issue['id']}")
+        page = node["comments"]
+        comments["nodes"].extend(comment for comment in page["nodes"] if comment)
+        comments["pageInfo"] = page["pageInfo"]
+
+
+def fetch_recent_issues(
+    org: str, cutoff_date: str, *, allowed_repos: set[str] | None = None
+) -> list[dict[str, Any]]:
+    issues = fetch_search_nodes(f"org:{org} is:issue updated:>={cutoff_date} sort:updated-desc", RECENT_ISSUES_QUERY)
+    for issue in issues:
+        if allowed_repos is not None and issue["repository"]["nameWithOwner"] not in allowed_repos:
+            continue
+        fetch_remaining_issue_comments(issue)
+    return issues
 
 
 def fetch_recent_discussions(repo: str, cutoff: datetime) -> list[dict[str, Any]]:
@@ -741,10 +769,10 @@ def aggregate_recent_activity(
         if repo not in allowed_repos:
             continue
         title = pr.get("title") or f"PR #{pr.get('number')}"
-        author = normalize_login(pr.get("author", {}).get("login"), aliases)
+        author = human_author_login(pr, ignored_logins, aliases)
         merged_at = pr.get("mergedAt")
         last_pr_activity = pr.get("updatedAt") or pr.get("createdAt")
-        if is_human_login(author, ignored_logins, aliases):
+        if author:
             if occurred_at_or_after(merged_at, cutoff):
                 record_recent_activity(
                     contributors,
@@ -772,8 +800,8 @@ def aggregate_recent_activity(
                     score=weights["open_pr"],
                 )
         for review in pr.get("reviews", {}).get("nodes", []):
-            reviewer = normalize_login(review.get("author", {}).get("login"), aliases)
-            if not is_human_login(reviewer, ignored_logins, aliases) or reviewer == author:
+            reviewer = human_author_login(review, ignored_logins, aliases)
+            if not reviewer or reviewer == author:
                 continue
             submitted_at = review.get("submittedAt")
             if not occurred_at_or_after(submitted_at, cutoff):
@@ -789,8 +817,8 @@ def aggregate_recent_activity(
                 score=weights["review"],
             )
         for comment in pr.get("comments", {}).get("nodes", []):
-            commenter = normalize_login(comment.get("author", {}).get("login"), aliases)
-            if not is_human_login(commenter, ignored_logins, aliases) or commenter == author:
+            commenter = human_author_login(comment, ignored_logins, aliases)
+            if not commenter or commenter == author:
                 continue
             created_at = comment.get("createdAt")
             if not occurred_at_or_after(created_at, cutoff):
@@ -811,10 +839,10 @@ def aggregate_recent_activity(
         if repo not in allowed_repos:
             continue
         title = issue.get("title") or f"Issue #{issue.get('number')}"
-        author = normalize_login(issue.get("author", {}).get("login"), aliases)
+        author = human_author_login(issue, ignored_logins, aliases)
         for comment in issue.get("comments", {}).get("nodes", []):
-            commenter = normalize_login(comment.get("author", {}).get("login"), aliases)
-            if not is_human_login(commenter, ignored_logins, aliases) or commenter == author:
+            commenter = human_author_login(comment, ignored_logins, aliases)
+            if not commenter or commenter == author:
                 continue
             created_at = comment.get("createdAt")
             if not occurred_at_or_after(created_at, cutoff):
@@ -835,10 +863,10 @@ def aggregate_recent_activity(
             continue
         for discussion in discussions:
             title = discussion.get("title") or f"Discussion #{discussion.get('number')}"
-            author = normalize_login(discussion.get("author", {}).get("login"), aliases)
+            author = human_author_login(discussion, ignored_logins, aliases)
             for comment in discussion.get("comments", {}).get("nodes", []):
-                commenter = normalize_login(comment.get("author", {}).get("login"), aliases)
-                if not is_human_login(commenter, ignored_logins, aliases) or commenter == author:
+                commenter = human_author_login(comment, ignored_logins, aliases)
+                if not commenter or commenter == author:
                     continue
                 created_at = comment.get("createdAt")
                 if not occurred_at_or_after(created_at, cutoff):
@@ -992,7 +1020,7 @@ def enrich_history(
     org = policy["org"]
     merged = search_issues(f"org:{org} is:pr author:{login} is:merged", limit=20)
     authored = search_issues(f"org:{org} is:pr author:{login}", limit=20)
-    reviewed = search_issues(f"org:{org} is:pr reviewed-by:{login}", limit=20)
+    reviewed = search_issues(f"org:{org} is:pr reviewed-by:{login} -author:{login}", limit=20)
     issue_help = search_issues(f"org:{org} is:issue commenter:{login} -author:{login}", limit=20)
 
     quarter_keys = set(contributor.get("_quarter_keys", set()))
@@ -1230,7 +1258,7 @@ def scan_contributors(policy: dict[str, Any], overrides: dict[str, Any], *, incl
     cutoff = utc_now() - timedelta(days=int(policy["lookbackDays"]))
     cutoff_date = cutoff.date().isoformat()
     pull_requests = fetch_recent_pull_requests(policy["org"], cutoff_date)
-    issues = fetch_recent_issues(policy["org"], cutoff_date)
+    issues = fetch_recent_issues(policy["org"], cutoff_date, allowed_repos=set(repos_scanned))
     discussion_nodes_by_repo: dict[str, list[dict[str, Any]]] = {}
     if include_discussions:
         for repo in repos_scanned:
@@ -1276,7 +1304,8 @@ def scan_contributors(policy: dict[str, Any], overrides: dict[str, Any], *, incl
             "Recent score includes merged/open PRs, reviews, PR comments, issue comments, and repository bonus.",
             "Discussion comments are supplemental only and do not change the default score.",
             "Member detection is inferred from apollo-community membership requests and may require role-overrides for historical/manual cases.",
-            "Historical review/help counts rely on GitHub search thread counts, not exact review submission totals.",
+            "Recent reviews count submissions on other authors' PRs. Historical reviews count distinct PRs by other authors.",
+            "Historical issue help counts distinct issues by other authors with at least one comment from the contributor.",
         ],
     }
     return payload

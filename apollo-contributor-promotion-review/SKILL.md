@@ -46,6 +46,8 @@ python3 "$SKILL_ROOT/scripts/contributor_promotion_review.py" \
 ```
 
 4. Review the recommendations manually before taking action.
+- The scan excludes GitHub bots and reads all comment pages for each in-scope issue. Only comments within the review window contribute to the recent score.
+- Recent reviews count submissions on other authors' PRs. Historical `reviewedPullRequests` counts distinct PRs by other authors. Older reports may include self-reviews in historical counts.
 - `Member` means the evidence is strong enough to consider sending a membership invitation flow, but 2FA and sponsorship remain manual checks.
 - `Committer discussion` means the candidate looks ready for a PMC nomination discussion, not that the promotion should happen automatically.
 - `Candidate for PMC discussion` means the candidate looks strong enough for internal PMC consideration, not that the vote has happened.
